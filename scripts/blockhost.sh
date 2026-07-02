@@ -234,7 +234,11 @@ cmd_inspect() {
   echo "== tentatives bloquées EN DIRECT (pflog0, Ctrl-C pour arrêter) =="
   if [ -z "$ips" ]; then echo "(pas d'IP à écouter)"; return 0; fi
   if ! ifconfig pflog0 >/dev/null 2>&1; then
-    echo "pflog0 absent sur cette machine."; return 0
+    ifconfig pflog0 create >/dev/null 2>&1 || true   # certains macOS ne le créent pas d'office
+  fi
+  if ! ifconfig pflog0 >/dev/null 2>&1; then
+    echo "pflog0 indisponible (création impossible). Live tail impossible ; les compteurs pf ci-dessus font foi."
+    return 0
   fi
   # Si les règles chargées ne loguent pas, rien n'arrivera sur pflog0.
   if ! pfctl -a "$ANCHOR_NAME" -s rules 2>/dev/null | grep -q 'log'; then
