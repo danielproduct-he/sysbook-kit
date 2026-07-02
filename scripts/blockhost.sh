@@ -14,7 +14,9 @@
 #   - une IP/CIDR  -> ajoutée seulement à la table pf (hosts ne gère que des noms)
 #
 # Notes :
-#   - pf résout les hostnames AU CHARGEMENT. Si les IP changent, relance "block".
+#   - Les hostnames sont résolus en IP par dig au moment du "block" (dig ignore
+#     /etc/hosts ; sinon pf lirait notre propre entrée hosts et récupérerait
+#     0.0.0.0 -> table vide). Si les IP changent, relance "block".
 #   - Une app tapant une IP en dur contourne /etc/hosts mais reste bloquée par pf
 #     tant que c'est une des IP résolues/listées au dernier "block".
 #   - "block" purge aussi les connexions DÉJÀ ouvertes (pfctl -k) : sinon pf laisse
@@ -88,24 +90,36 @@ cmd_block() {
   need_root
   shift || true
   [ "$#" -ge 1 ] || die "donne au moins un hostname. Ex : sudo $0 block hostname.com"
-  local hosts=("$@")
+  # Résout chaque hostname en IP via dig. IMPORTANT : dig ignore /etc/hosts, alors
+  # que pf (getaddrinfo au chargement) le lit et récupérerait 0.0.0.0 à cause de
+  # NOTRE propre entrée hosts -> table vide. On met donc des IP dans la table.
+  local ip_entries="" hostnames="" resolved t ip
+  for t in "$@"; do
+    if is_ip "$t"; then
+      ip_entries="$ip_entries $t"
+    else
+      hostnames="$hostnames $t"
+      resolved="$(ips_for_target "$t")"
+      [ -n "$resolved" ] || echo "AVERTISSEMENT : '$t' ne résout vers aucune IP (bloqué via /etc/hosts uniquement)."
+      for ip in $resolved; do ip_entries="$ip_entries $ip"; done
+    fi
+  done
 
-  # 1) /etc/hosts — coupe la résolution (seulement pour les hostnames)
+  # 1) /etc/hosts — coupe la résolution par nom (hostnames uniquement)
   strip_markers "$HOSTS"
   {
     echo "$BEGIN"
-    for h in "${hosts[@]}"; do
-      if is_ip "$h"; then continue; fi   # une IP/CIDR n'a rien à faire dans /etc/hosts
+    for h in $hostnames; do
       echo "0.0.0.0 $h"
       echo ":: $h"
     done
     echo "$END"
   } >> "$HOSTS"
 
-  # 2) Anchor pf — filtre paquet, in + out, tous ports, tous protocoles.
+  # 2) Anchor pf — table d'IP RÉSOLUES ; règles in + out, tous ports/protocoles.
   #    "log" => les paquets bloqués sont journalisés sur pflog0 (lu par "inspect").
   {
-    echo "table <${ANCHOR_NAME}> persist { ${hosts[*]} }"
+    echo "table <${ANCHOR_NAME}> persist {$ip_entries }"
     echo "block drop log quick from any to <${ANCHOR_NAME}>"
     echo "block drop log quick from <${ANCHOR_NAME}> to any"
   } > "$ANCHOR_FILE"
@@ -119,8 +133,8 @@ cmd_block() {
     echo "$END"
   } >> "$PF_CONF"
 
-  # Mémorise pour "status"
-  printf '%s\n' "${hosts[@]}" > "$STORE"
+  # Mémorise les cibles d'origine pour "status"/"inspect"
+  printf '%s\n' "$@" > "$STORE"
 
   # (Re)charge et active pf
   pfctl -f "$PF_CONF"
@@ -129,7 +143,7 @@ cmd_block() {
   kill_states   # coupe aussi les connexions déjà ouvertes
   flush_dns
 
-  echo "Bloqués : ${hosts[*]}"
+  echo "Bloqués : $*"
   echo "IP résolues et bloquées par pf :"
   pfctl -a "$ANCHOR_NAME" -t "$ANCHOR_NAME" -T show 2>/dev/null || echo "  (aucune IP résolue)"
 }
