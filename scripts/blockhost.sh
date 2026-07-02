@@ -219,13 +219,21 @@ cmd_inspect() {
 
   echo "== tentatives bloquées EN DIRECT (pflog0, Ctrl-C pour arrêter) =="
   if [ -z "$ips" ]; then echo "(pas d'IP à écouter)"; return 0; fi
+  if ! ifconfig pflog0 >/dev/null 2>&1; then
+    echo "pflog0 absent sur cette machine."; return 0
+  fi
+  # Si les règles chargées ne loguent pas, rien n'arrivera sur pflog0.
+  if ! pfctl -a "$ANCHOR_NAME" -s rules 2>/dev/null | grep -q 'log'; then
+    echo "ATTENTION : les règles chargées ne loguent pas encore."
+    echo "Relance 'sudo $0 block <cibles>' pour recharger avec les règles 'log', puis réessaie."
+    echo
+  fi
   local filter="" first=1
   for ip in $ips; do
     if [ "$first" = 1 ]; then filter="host $ip"; first=0; else filter="$filter or host $ip"; fi
   done
   echo "> tcpdump -n -e -ttt -i pflog0 $filter"
-  tcpdump -n -e -ttt -i pflog0 $filter 2>/dev/null \
-    || echo "(pflog0 indispo ; si aucune ligne, relance 'block' pour charger les règles 'log')"
+  tcpdump -n -e -ttt -i pflog0 $filter || true   # erreur réelle affichée, plus de 2>/dev/null
 }
 
 case "${1:-}" in
