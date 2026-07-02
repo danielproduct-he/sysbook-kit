@@ -6,7 +6,8 @@
 # Usage :
 #   sudo ./blockhost.sh block   hostname.com [1.2.3.4] [10.0.0.0/24] ...
 #   sudo ./blockhost.sh unblock
-#   sudo ./blockhost.sh status
+#   sudo ./blockhost.sh status              # liste indexée + état pf
+#   sudo ./blockhost.sh inspect <N>         # ce qui se passe pour la cible n°N
 #
 # On peut mélanger hostnames, IP (v4/v6) et CIDR dans les arguments :
 #   - un hostname  -> ajouté à /etc/hosts (coupe la résolution) ET à la table pf
@@ -18,6 +19,8 @@
 #     tant que c'est une des IP résolues/listées au dernier "block".
 #   - "block" purge aussi les connexions DÉJÀ ouvertes (pfctl -k) : sinon pf laisse
 #     vivre les états existants et ne bloquerait que le nouveau trafic.
+#   - Les règles utilisent "block drop log" : chaque paquet bloqué part sur pflog0,
+#     ce que "inspect" lit en direct via tcpdump.
 #
 set -euo pipefail
 
@@ -41,6 +44,17 @@ is_ip() {
     *.*.*.*)   return 0 ;;   # IPv4
     *)         return 1 ;;
   esac
+}
+
+# Renvoie les IP d'une cible : elle-même si IP/CIDR, sinon résolution DNS live
+# (A + AAAA). Les lignes CNAME de dig se terminent par un point, on les jette.
+ips_for_target() {
+  local t="$1"
+  if is_ip "$t"; then
+    printf '%s\n' "$t"
+  else
+    { dig +short "$t" A; dig +short "$t" AAAA; } 2>/dev/null | grep -Ev '[.]$'
+  fi
 }
 
 # Supprime le bloc entre les marqueurs dans un fichier (BSD sed).
@@ -88,11 +102,12 @@ cmd_block() {
     echo "$END"
   } >> "$HOSTS"
 
-  # 2) Anchor pf — filtre paquet, in + out, tous ports
+  # 2) Anchor pf — filtre paquet, in + out, tous ports, tous protocoles.
+  #    "log" => les paquets bloqués sont journalisés sur pflog0 (lu par "inspect").
   {
     echo "table <${ANCHOR_NAME}> persist { ${hosts[*]} }"
-    echo "block drop quick from any to <${ANCHOR_NAME}>"
-    echo "block drop quick from <${ANCHOR_NAME}> to any"
+    echo "block drop log quick from any to <${ANCHOR_NAME}>"
+    echo "block drop log quick from <${ANCHOR_NAME}> to any"
   } > "$ANCHOR_FILE"
 
   # Référence l'anchor dans pf.conf (en fin de fichier : après nat/rdr, OK)
@@ -137,8 +152,8 @@ cmd_status() {
   echo "== /etc/hosts =="
   sed -n "/^${BEGIN}\$/,/^${END}\$/p" "$HOSTS" 2>/dev/null || true
   echo
-  echo "== hostnames bloqués =="
-  [ -f "$STORE" ] && cat "$STORE" || echo "(aucun)"
+  echo "== cibles bloquées (index) =="
+  [ -f "$STORE" ] && [ -s "$STORE" ] && nl -ba -w2 -s'. ' "$STORE" || echo "(aucune)"
   echo
   echo "== règles pf (anchor ${ANCHOR_NAME}) =="
   pfctl -a "$ANCHOR_NAME" -s rules 2>/dev/null || echo "(anchor absent)"
@@ -150,9 +165,73 @@ cmd_status() {
   pfctl -s info 2>/dev/null | head -1 || true
 }
 
+# inspect <N> — ce qui se passe réellement pour la cible n°N de la liste :
+# IP actuelles, présence dans la table pf, compteurs de paquets bloqués,
+# sockets ouverts vers ces IP, puis les tentatives bloquées en direct (pflog0).
+cmd_inspect() {
+  need_root
+  shift || true
+  local idx="${1:-}"
+  [ -f "$STORE" ] && [ -s "$STORE" ] || die "aucune cible enregistrée. Lance 'block' d'abord."
+  if [ -z "$idx" ]; then
+    echo "Précise un index. Cibles :"; nl -ba -w2 -s'. ' "$STORE"; exit 1
+  fi
+  case "$idx" in *[!0-9]*|'') die "index invalide : '$idx' (attendu un nombre)." ;; esac
+
+  local target; target="$(awk -v n="$idx" 'NR==n' "$STORE")"
+  [ -n "$target" ] || die "index $idx hors liste (voir 'blockhost status')."
+
+  echo "== cible #$idx =="
+  echo "$target"
+  echo
+
+  local ips; ips="$(ips_for_target "$target")"
+  echo "== IP actuelles (résolution live) =="
+  [ -n "$ips" ] && echo "$ips" || echo "(aucune résolution)"
+  echo
+
+  echo "== présence dans la table pf =="
+  if [ -n "$ips" ]; then
+    for ip in $ips; do
+      if pfctl -a "$ANCHOR_NAME" -t "$ANCHOR_NAME" -T test "$ip" >/dev/null 2>&1; then
+        echo "$ip : dans la table (bloquée)"
+      else
+        echo "$ip : PAS dans la table — relance 'block' pour re-résoudre"
+      fi
+    done
+  else
+    echo "(rien à tester)"
+  fi
+  echo
+
+  echo "== compteurs pf, paquets/octets bloqués (toute la table) =="
+  pfctl -a "$ANCHOR_NAME" -t "$ANCHOR_NAME" -T show -v 2>/dev/null || echo "(indispo)"
+  echo
+
+  echo "== sockets en cours vers ces IP (lsof) =="
+  local shown=0 out
+  for ip in $ips; do
+    out="$(lsof -nP -i "@$ip" 2>/dev/null || true)"
+    [ -n "$out" ] && { echo "$out"; shown=1; }
+  done
+  [ "$shown" = 0 ] && echo "(aucun socket ouvert vers ces IP)"
+  echo
+
+  echo "== tentatives bloquées EN DIRECT (pflog0, Ctrl-C pour arrêter) =="
+  if [ -z "$ips" ]; then echo "(pas d'IP à écouter)"; return 0; fi
+  local filter="" first=1
+  for ip in $ips; do
+    if [ "$first" = 1 ]; then filter="host $ip"; first=0; else filter="$filter or host $ip"; fi
+  done
+  echo "> tcpdump -n -e -ttt -i pflog0 $filter"
+  tcpdump -n -e -ttt -i pflog0 $filter 2>/dev/null \
+    || echo "(pflog0 indispo ; si aucune ligne, relance 'block' pour charger les règles 'log')"
+}
+
 case "${1:-}" in
   block)   cmd_block "$@" ;;
   unblock) cmd_unblock ;;
   status)  cmd_status ;;
-  *) echo "Usage: sudo $0 {block <hostname...>|unblock|status}"; exit 1 ;;
+  inspect) cmd_inspect "$@" ;;
+  *) echo "Usage: sudo $0 {block <hostname...>|unblock|status|inspect <N>}"; exit 1 ;;
 esac

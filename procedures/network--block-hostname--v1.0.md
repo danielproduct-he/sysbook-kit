@@ -44,19 +44,24 @@ sudo blockhost block homeexchange.mdm.getprimo.com
 # mixed example:
 # sudo blockhost block homeexchange.mdm.getprimo.com 1.2.3.4 10.0.0.0/24
 
-# 3. inspect the current state
+# 3. see the state — targets are numbered (index) here
 sudo blockhost status   # (status also works without sudo, read-only)
 
-# 4. remove everything this tool added
+# 4. see what is really happening for a given target (by index from `status`)
+sudo blockhost inspect 1
+
+# 5. remove everything this tool added
 sudo blockhost unblock
 ```
 
-The `pf` rules loaded into the `blockhost` anchor are, deliberately, unqualified so they match all protocols and ports in both directions:
+The `pf` rules loaded into the `blockhost` anchor are, deliberately, unqualified so they match all protocols and ports in both directions. `log` mirrors every dropped packet to `pflog0` so `inspect` can show blocked attempts live:
 
 ```
-block drop quick from any to <blockhost>
-block drop quick from <blockhost> to any
+block drop log quick from any to <blockhost>
+block drop log quick from <blockhost> to any
 ```
+
+`inspect <N>` resolves target #N (index shown by `status`) and prints its current IPs, whether they are in the `pf` table, cumulative blocked-packet counters, open sockets to those IPs (`lsof`), then tails blocked attempts in real time from `pflog0` (`tcpdump`). Note: logging requires the `log` rules, so after upgrading re-run `block` once to reload them.
 
 ## Verification
 
@@ -92,5 +97,6 @@ sudo rm -f /usr/local/bin/blockhost
 * **pf resolves hostnames at load time only.** If the target's IPs change, re-run `blockhost block …` to re-resolve.
 * **Established connections.** `block` purges existing `pf` state (`pfctl -k`), but a socket opened *before* `pf` was enabled has no state to kill and simply hangs until TCP timeout; restart the owning process to drop it immediately.
 * **All protocols/ports.** The rules omit `proto` and `port` on purpose — TCP, UDP, ICMP and QUIC (UDP/443) are all covered, both directions.
+* **Inspecting.** `inspect <N>` is the observability path: the `log` keyword feeds `pflog0`, and `tcpdump -i pflog0 host <ip>` shows exactly which process/port is being blocked, live. The cumulative table counters (`pfctl -T show -v`) show how much has been dropped so far.
 * **Complementary tooling.** For outbound blocking that follows DNS changes continuously and filters per-process, an application-layer firewall (LuLu, Little Snitch) is a better fit than static `pf` rules.
 * Do not commit real internal hostnames/IPs you want kept private; the examples here are placeholders.
