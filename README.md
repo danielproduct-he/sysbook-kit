@@ -13,9 +13,11 @@ sysbook-kit/
 ├── README.md
 ├── procedures/              # all procedure files go here
 │   ├── homebrew--multi-user-access--v1.0.md
-│   ├── docker--cgroup-permissions--v1.0.md
-│   ├── git--stash-unstaged-changes--v1.0.md
+│   ├── network--block-hostname--v1.0.md
 │   └── ...                  # add more procedures here
+├── scripts/                 # runnable utilities referenced by procedures
+│   └── blockhost.sh
+├── skills/                  # agent-oriented runbooks (SKILL.md per folder)
 └── templates/               # optional: skeleton templates for new procedures
 
 ```
@@ -26,6 +28,7 @@ sysbook-kit/
 <category>--<short-description>--v<major>.<minor>.md
 
 ```
+- **scripts/** — self-contained shell utilities that a procedure installs or invokes (e.g. `blockhost.sh`).
 - **templates/** — optional folder for boilerplate procedure files with YAML front-matter.
 
 ---
